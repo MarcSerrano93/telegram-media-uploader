@@ -9,3 +9,4 @@ requests==2.34.2
 rsa==4.9.1
 Telethon==1.45.0
 urllib3==2.8.0
+isal==1.9.1
