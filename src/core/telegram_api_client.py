@@ -135,11 +135,19 @@ class TelegramApiClient(PipelineStage):
         stem, extension = os.path.splitext(file_name)
         return shorten_for_telegram(stem, extension) + extension
 
-    async def _upload_part(self, client, file_path, telegram_name, part_label):
+    def _get_file_size(self, folder, name, split_zip):
+        return split_zip.part_sizes[name] if split_zip else os.path.getsize(os.path.join(folder, name))
+
+    def _open_file(self, folder, name, split_zip):
+        file = split_zip.open_part(name) if split_zip else open(os.path.join(folder, name), "rb")
+        return ReadAheadFile(file, self._get_file_size(folder, name, split_zip))
+
+    async def _upload_part(self, client, open_file, telegram_name, part_label):
         """
         Uploads the file in parallel. It is not visible in Telegram until it is sent in a message.
+        open_file: a function that opens it, called in another thread as it can take long (see SplitZip.open_part).
         """
-        with ReadAheadFile(open(file_path, "rb"), os.path.getsize(file_path)) as f:
+        with await asyncio.to_thread(open_file) as f:
             return await upload_file(client, f, telegram_name, self._make_progress_printer(telegram_name, part_label))
 
     async def _send_album(self, client, supergroup, topic_id, file_names, uploaded_files):
@@ -151,9 +159,10 @@ class TelegramApiClient(PipelineStage):
         files = uploaded_files[0] if len(uploaded_files) == 1 else uploaded_files
         await client.send_file(entity=supergroup, file=files, force_document=True, reply_to=topic_id, silent=True)
 
-    async def _upload_files(self, client, supergroup, topic_id, item, label, folder, file_names, sent_files):
+    async def _upload_files(self, client, supergroup, topic_id, item, label, folder, file_names, sent_files, split_zip=None):
         """
         Uploads the files of folder that are not in sent_files, in order and in albums of up to 10.
+        split_zip: if given, the files are its parts, created while they are uploaded, and folder is not used.
         label: what is uploaded, for the logs (e.g. "movie: <title>").
         Files are uploaded and recognized by their Telegram name, see _get_telegram_file_name.
         """
@@ -172,10 +181,9 @@ class TelegramApiClient(PipelineStage):
             album_names = pending[i:i + ALBUM_MAX_FILES]
             uploaded_files = []
             for name in album_names:
-                file_path = os.path.join(folder, name)
                 part_label = f"file {file_names.index(name) + 1}/{len(file_names)}"
-                uploaded_files.append(await self._retry(item, lambda: self._upload_part(client, file_path, telegram_names[name], part_label)))
-                total_size += os.path.getsize(file_path)
+                uploaded_files.append(await self._retry(item, lambda: self._upload_part(client, lambda: self._open_file(folder, name, split_zip), telegram_names[name], part_label)))
+                total_size += self._get_file_size(folder, name, split_zip)
             album_telegram_names = [telegram_names[name] for name in album_names]
             await self._retry(item, lambda: self._send_album(client, supergroup, topic_id, album_telegram_names, uploaded_files))
         elapsed_time = max(time.time() - start_time, 0.001)

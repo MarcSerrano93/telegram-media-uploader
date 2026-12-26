@@ -1,6 +1,4 @@
 import os
-import zipfile
-from pathlib import Path
 from queue import Queue
 
 import pytest
@@ -35,9 +33,9 @@ def run_splitter(movies, destination, limit_mb=1):
 
 def failing_split(errors):
     """
-    Returns a create_split_zip that raises the given errors one per call, then splits for real.
+    Returns a SplitZip that raises the given errors one per call, then works for real.
     """
-    real_split = file_splitter.create_split_zip
+    real_split = file_splitter.SplitZip
     def split(*args):
         if errors:
             raise errors.pop(0)
@@ -52,7 +50,7 @@ def test_small_file_stays_in_the_source(make_movie, destination):
     assert os.path.isfile(movie.file_full_path)
     assert os.listdir(destination) == []
     assert movie.destination_path == str(destination / "Small (2024) {tmdb-1}")
-    assert movie.zip_parts_path == ""
+    assert movie.split_zip is None
     assert movie.status == FileStatus.SPLIT
 
 def test_file_of_exactly_the_limit_is_not_split(make_movie, destination):
@@ -60,95 +58,59 @@ def test_file_of_exactly_the_limit_is_not_split(make_movie, destination):
 
     run_splitter([movie], destination)
 
-    assert movie.zip_parts_path == ""
+    assert movie.split_zip is None
     assert os.listdir(destination) == []
 
-def test_big_file_is_split_and_original_kept(make_movie, destination):
+def test_big_file_is_split_without_writing_to_disk(make_movie, destination, capsys):
     movie = make_movie("Big (2024) {tmdb-1}.mkv", size=2 * MB + MB // 2, title="Big: Movie?")
 
     assert run_splitter([movie], destination, limit_mb=1) == [movie]
 
-    folder = destination / "Big (2024) {tmdb-1}" / "zip_files"
     # Characters not allowed in file names are replaced
-    parts = sorted(os.listdir(folder))
-    assert parts == ["Big. Movie. (2024).zip.001", "Big. Movie. (2024).zip.002", "Big. Movie. (2024).zip.003"]
-    assert all(os.path.getsize(folder / part) <= MB for part in parts)
+    assert list(movie.split_zip.part_sizes) == ["Big. Movie. (2024).zip.001", "Big. Movie. (2024).zip.002", "Big. Movie. (2024).zip.003"]
+    assert all(size <= MB for size in movie.split_zip.part_sizes.values())
+    assert os.listdir(destination) == []
     assert os.path.exists(movie.file_full_path)
-    assert movie.zip_parts_path == str(folder)
-    assert not os.path.exists(f"{folder}.partial")
+    assert movie.destination_path == str(destination / "Big (2024) {tmdb-1}")
     assert movie.status == FileStatus.SPLIT
+    assert "\"Big (2024) {tmdb-1}.mkv\" (2.5 MB) will be uploaded in 3 zip parts" in capsys.readouterr().out
 
 def test_long_title_is_cut_so_the_part_names_fit_in_telegram(make_movie, destination):
     movie = make_movie("Long (2024) {tmdb-1}.mkv", size=MB + 1, title="Una película con un título larguísimo que no cabe en Telegram")
 
     run_splitter([movie], destination)
 
-    parts = sorted(os.listdir(destination / "Long (2024) {tmdb-1}" / "zip_files"))
+    parts = list(movie.split_zip.part_sizes)
     assert parts == ["Una película con un título larguísimo que no (2024).zip.001",
                      "Una película con un título larguísimo que no (2024).zip.002"]
     assert all(len(part.encode()) <= utils.TELEGRAM_FILE_NAME_MAX_BYTES for part in parts)
 
-def test_parts_contain_the_movie(make_movie, destination, tmp_path):
-    movie = make_movie("Big (2024) {tmdb-1}.mkv", size=MB + 1, title="Big")
-    run_splitter([movie], destination)
-
-    folder = destination / "Big (2024) {tmdb-1}" / "zip_files"
-    joined = tmp_path / "joined.zip"
-    with open(joined, "wb") as f:
-        for part in sorted(os.listdir(folder)):
-            f.write((folder / part).read_bytes())
-    with zipfile.ZipFile(joined) as archive:
-        assert archive.read("Big (2024) {tmdb-1}.mkv") == Path(movie.file_full_path).read_bytes()
-
-def test_split_logs_start_and_end(make_movie, destination, capsys):
+def test_parts_left_by_a_previous_version_are_deleted(make_movie, destination):
     movie = make_movie("Big (2024) {tmdb-1}.mkv", size=MB + 1)
-
-    run_splitter([movie], destination)
-
-    output = capsys.readouterr().out
-    assert "Splitting \"Big (2024) {tmdb-1}.mkv\" (1.0 MB)..." in output
-    assert "\"Big (2024) {tmdb-1}.mkv\" split into 2 parts in 0m 0s" in output
-
-def test_already_split_file_is_not_split_again(make_movie, destination, monkeypatch):
-    movie = make_movie("Big (2024) {tmdb-1}.mkv", size=MB + 1)
-    (destination / "Big (2024) {tmdb-1}" / "zip_files").mkdir(parents=True)
-    monkeypatch.setattr(file_splitter, "create_split_zip", failing_split([AssertionError("split again")]))
+    folder = destination / "Big (2024) {tmdb-1}"
+    for name in ("zip_files", "zip_files.partial", "mkv_parts"):
+        (folder / name).mkdir(parents=True)
+        (folder / name / "part").write_bytes(b"part")
 
     assert run_splitter([movie], destination) == [movie]
-    assert error_reasons() == []
 
-def test_movie_uploaded_before_is_split_again(make_movie, destination):
-    # After a full upload its folder exists, with only the original or empty, and its parts were deleted
-    movie = make_movie("Big (2024) {tmdb-1}.mkv", size=MB + 1)
-    (destination / "Big (2024) {tmdb-1}").mkdir()
-
-    assert run_splitter([movie], destination) == [movie]
-    assert len(os.listdir(destination / "Big (2024) {tmdb-1}" / "zip_files")) == 2
+    assert os.listdir(folder) == ["mkv_parts"]
+    assert os.path.exists(movie.file_full_path)
 
 def test_failed_split_is_retried(make_movie, destination, monkeypatch):
     movie = make_movie("Big (2024) {tmdb-1}.mkv", size=MB + 1)
-    monkeypatch.setattr(file_splitter, "create_split_zip", failing_split([OSError("Disk busy")]))
+    monkeypatch.setattr(file_splitter, "SplitZip", failing_split([OSError("Disk busy")]))
 
     assert run_splitter([movie], destination) == [movie]
-    assert len(os.listdir(destination / "Big (2024) {tmdb-1}" / "zip_files")) == 2
+    assert len(movie.split_zip.part_sizes) == 2
 
 def test_split_failing_3_times_is_reported(make_movie, destination, monkeypatch):
     movie = make_movie("Big (2024) {tmdb-1}.mkv", size=MB + 1)
-    monkeypatch.setattr(file_splitter, "create_split_zip", failing_split([OSError("No space left on device")] * 3))
+    monkeypatch.setattr(file_splitter, "SplitZip", failing_split([OSError("Disk busy")] * 3))
 
     assert run_splitter([movie], destination) == []
-    assert error_reasons() == [("SPLIT", movie.file_name, "No space left on device (failed after 3 attempts)")]
-    # Only the temporary folder is left, so the next run splits it again
-    assert not os.path.exists(destination / "Big (2024) {tmdb-1}" / "zip_files")
+    assert error_reasons() == [("SPLIT", movie.file_name, "Disk busy (failed after 3 attempts)")]
     assert movie.status == FileStatus.ERROR
-
-def test_too_long_path_fails_without_retrying(make_movie, destination, monkeypatch, capsys):
-    movie = make_movie("Big (2024) {tmdb-1}.mkv", size=MB + 1)
-    monkeypatch.setattr(utils, "MAX_PATH_LENGTH", 10)
-
-    assert run_splitter([movie], destination) == []
-    assert "Path too long" in error_reasons()[0][2]
-    assert "retrying" not in capsys.readouterr().out
 
 def test_missing_source_file_is_reported(make_movie, destination):
     movie = make_movie()

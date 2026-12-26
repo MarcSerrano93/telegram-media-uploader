@@ -3,7 +3,11 @@ Movie upload logic (and the shared Telegram code under it) with the fake Telegra
 no network and no account needed.
 """
 import asyncio
+import io
+import math
 import os
+import zipfile
+from pathlib import Path
 from queue import Queue
 from types import SimpleNamespace
 
@@ -12,10 +16,11 @@ from telethon.errors import ForbiddenError
 from telethon.tl.core.gzippacked import GzipPacked
 
 from conftest import FakeGroup, warning_reasons
-from core import shared_state
+from core import shared_state, telegram_api_client
 from core.constants import FileStatus
 from core.telegram_api_client import TOPIC_ICON_MOVIE, TOPIC_TITLE_MAX_LENGTH
 from core.utils import TELEGRAM_FILE_NAME_MAX_BYTES, PermanentError
+from core.zip_split import SplitZip
 from movies import telegram_api_client as movies_telegram_api_client
 from movies.telegram_api_client import MovieTelegramApiClient
 
@@ -24,16 +29,14 @@ GROUP = FakeGroup("group")
 @pytest.fixture
 def split_movie(make_movie, tmp_path):
     """
-    Returns a function that creates a movie already split into the given number of parts in the destination.
+    Returns a function that creates a movie with its zip split into the given number of parts.
     """
     def make(parts=3, **kwargs):
-        movie = make_movie(**kwargs)
+        movie = make_movie(size=10_000, **kwargs)
         movie.destination_path = str(tmp_path / "destination" / os.path.splitext(movie.file_name)[0])
-        movie.zip_parts_path = os.path.join(movie.destination_path, "zip_files")
-        os.makedirs(movie.zip_parts_path)
-        for part in range(1, parts + 1):
-            with open(os.path.join(movie.zip_parts_path, f"Película (2024).zip.{part:03d}"), "wb") as f:
-                f.write(b"part")
+        [zip_size] = SplitZip(movie.file_full_path, "Whole.zip", 1_000_000).part_sizes.values()
+        movie.split_zip = SplitZip(movie.file_full_path, "Película (2024).zip", math.ceil(zip_size / parts))
+        assert len(movie.split_zip.part_sizes) == parts
         return movie
     return make
 
@@ -55,7 +58,7 @@ def test_new_movie_creates_topic_poster_and_one_album(telegram, split_movie):
     assert telegram.sent_albums == [part_names(3)]
     assert movie.status == FileStatus.UPLOADED
 
-def test_original_is_moved_next_to_its_parts(telegram, split_movie):
+def test_original_is_moved_to_its_folder(telegram, split_movie):
     movie = split_movie(parts=2)
 
     upload(telegram, movie)
@@ -261,17 +264,17 @@ def test_parts_are_kept_if_the_mkv_group_upload_fails(telegram, split_movie, mon
     with pytest.raises(RuntimeError, match="failed after 3 attempts"):
         asyncio.run(uploader._upload_item(telegram, GROUP, movie))
 
-    assert sorted(os.listdir(movie.destination_path)) == ["mkv_parts", "zip_files"]
-    assert len(os.listdir(movie.zip_parts_path)) == 2
+    assert os.listdir(movie.destination_path) == ["mkv_parts"]
     assert os.path.isfile(movie.file_full_path)
 
 def test_parts_that_cannot_be_deleted_only_give_a_warning(telegram, split_movie, monkeypatch):
     movie = split_movie(parts=1)
+    add_mkv_parts(movie)
     def failing_rmtree(path):
         raise PermissionError("File in use")
     monkeypatch.setattr(movies_telegram_api_client.shutil, "rmtree", failing_rmtree)
 
-    upload(telegram, movie)
+    upload_to_both_groups(telegram, movie)
 
     assert movie.status == FileStatus.UPLOADED
     assert "could not delete" in warning_reasons()[0][2]
@@ -345,13 +348,44 @@ def test_mkv_group_is_not_used_when_disabled(telegram, split_movie):
 
     assert [topic.group for topic in telegram.topics.values()] == ["group"]
 
-def test_missing_part_files_fail(telegram, split_movie):
-    movie = split_movie(parts=1)
-    for name in os.listdir(movie.zip_parts_path):
-        os.remove(os.path.join(movie.zip_parts_path, name))
+def test_big_movie_that_changed_fails_without_retrying(telegram, split_movie):
+    movie = split_movie(parts=2)
+    with open(movie.file_full_path, "ab") as f:
+        f.write(b"more")
 
-    with pytest.raises(PermanentError, match="No zip parts found"):
+    with pytest.raises(PermanentError, match="The file changed"):
         upload(telegram, movie)
+    assert telegram.sent_albums == []
+
+def unzip_uploaded_parts(telegram, count):
+    with zipfile.ZipFile(io.BytesIO(b"".join(telegram.contents[name] for name in part_names(count)))) as archive:
+        [name] = archive.namelist()
+        return name, archive.read(name)
+
+def test_uploaded_parts_contain_the_movie(telegram, split_movie):
+    movie = split_movie(parts=3)
+    content = Path(movie.file_full_path).read_bytes()
+
+    upload(telegram, movie)
+
+    assert unzip_uploaded_parts(telegram, 3) == (movie.file_name, content)
+
+def test_uploaded_parts_contain_the_movie_after_a_retry(telegram, split_movie, monkeypatch):
+    movie = split_movie(parts=3)
+    content = Path(movie.file_full_path).read_bytes()
+    real_upload_file = telegram_api_client.upload_file
+    attempts = []
+    async def upload_file(client, file, name, progress_callback):
+        attempts.append(name)
+        if attempts.count(name) == 1:
+            file.read()
+            raise ConnectionError("Connection reset")
+        return await real_upload_file(client, file, name, progress_callback)
+    monkeypatch.setattr(telegram_api_client, "upload_file", upload_file)
+
+    upload(telegram, movie)
+
+    assert unzip_uploaded_parts(telegram, 3) == (movie.file_name, content)
 
 def test_missing_small_movie_fails(telegram, small_movie):
     os.remove(small_movie.file_full_path)
