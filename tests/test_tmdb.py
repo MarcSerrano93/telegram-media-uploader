@@ -1,6 +1,7 @@
 """
 TMDB requests with a fake requests.get: no network and no API key needed.
 """
+import traceback
 from types import SimpleNamespace
 
 import pytest
@@ -50,5 +51,29 @@ def test_wrong_id_or_key_is_permanent(fake_tmdb, status_code, message):
 
 def test_server_error_can_be_retried(fake_tmdb):
     fake_tmdb.response = fake_response(500)
-    with pytest.raises(requests.HTTPError):
+    with pytest.raises(requests.RequestException, match="500 Server Error"):
         tmdb.get_info("tv/1", tmdb.LANGUAGE_EN, "not found")
+
+SECRET = "0123456789abcdef"
+
+def assert_key_is_hidden(error):
+    text = "".join(traceback.format_exception(error))
+    assert "api_key=***&language=en-US" in text
+    assert SECRET not in text
+
+def test_connection_errors_do_not_show_the_api_key(monkeypatch):
+    # A real request, to a port of this computer where nothing answers
+    monkeypatch.setenv("API_KEY", SECRET)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(tmdb, "API_URL", "http://127.0.0.1:1")
+    with pytest.raises(requests.RequestException, match="Max retries exceeded") as error:
+        tmdb.get_info("tv/1", tmdb.LANGUAGE_EN, "not found")
+    assert_key_is_hidden(error.value)
+
+def test_server_errors_do_not_show_the_api_key(fake_tmdb, monkeypatch):
+    monkeypatch.setenv("API_KEY", SECRET)
+    fake_tmdb.response = fake_response(500)
+    fake_tmdb.response.url = f"https://api.themoviedb.org/3/tv/1?api_key={SECRET}&language=en-US"
+    with pytest.raises(requests.RequestException) as error:
+        tmdb.get_info("tv/1", tmdb.LANGUAGE_EN, "not found")
+    assert_key_is_hidden(error.value)

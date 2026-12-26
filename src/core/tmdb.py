@@ -15,6 +15,7 @@ LANGUAGE_EN = "en-US"
 POSTER_BASE_URL = "https://image.tmdb.org/t/p/w500"
 BACKDROP_BASE_URL = "https://image.tmdb.org/t/p/w1280"
 TMDB_ID_REGEX = re.compile(r"\{tmdb-(\d+)\}")
+API_KEY_REGEX = re.compile(r"(api_key=)[^&\s]+")
 
 def parse_tmdb_id(text):
     """
@@ -34,11 +35,15 @@ def get_info(path, language, not_found_message):
     Returns the JSON of a TMDB request, e.g. path "movie/603" or "tv/1396".
     A wrong id or API key raises PermanentError, other errors can be retried.
     """
-    response = requests.get(f"{API_URL}/{path}", params={"api_key": os.getenv("API_KEY"), "language": language},
-                            timeout=REQUEST_TIMEOUT)
-    if response.status_code == 404:
-        raise PermanentError(not_found_message)
-    if response.status_code == 401:
-        raise PermanentError("Invalid TMDB API key")
-    response.raise_for_status()
-    return response.json()
+    try:
+        response = requests.get(f"{API_URL}/{path}", params={"api_key": os.getenv("API_KEY"), "language": language},
+                                timeout=REQUEST_TIMEOUT)
+        if response.status_code == 404:
+            raise PermanentError(not_found_message)
+        if response.status_code == 401:
+            raise PermanentError("Invalid TMDB API key")
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as e:
+        # The errors of requests have the URL, with the API key, and they are printed in the logs and the summary
+        raise requests.RequestException(API_KEY_REGEX.sub(r"\1***", str(e))) from None
