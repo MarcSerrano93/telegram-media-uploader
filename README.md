@@ -258,6 +258,7 @@ pytest
 | `pipeline_stage.py` | Base class of the stages, each one a thread connected by queues |
 | `tmdb.py` | TMDB requests and the `{tmdb-<id>}` tag |
 | `telegram_api_client.py` | Base of the upload stage: connection, topics, file uploads in albums |
+| `read_ahead.py` | Reads files in another thread while they are uploaded |
 | `zip_split.py` | Creates the multi-part zips |
 | `mkv_split.py` | Finds and runs `mkvmerge` to create playable MKV parts |
 | `utils.py` | Retries, error/warning reporting and the final summary |

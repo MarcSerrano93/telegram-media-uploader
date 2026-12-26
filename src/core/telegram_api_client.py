@@ -19,6 +19,7 @@ from telethon.tl.types import ForumTopic, UpdateNewChannelMessage
 
 from core.constants import Step, LogColor, PROJECT_ROOT
 from core.pipeline_stage import PipelineStage
+from core.read_ahead import ReadAheadFile
 from core.utils import with_retries_async, format_size, format_duration, shorten_for_telegram
 
 # Telethon tries to gzip everything it sends. File parts (512 KB of video) do not get smaller, it only wastes CPU
@@ -138,7 +139,7 @@ class TelegramApiClient(PipelineStage):
         """
         Uploads the file in parallel with FastTelethon. It is not visible in Telegram until it is sent in a message.
         """
-        with open(file_path, "rb") as f:
+        with open(file_path, "rb") as file, ReadAheadFile(file, os.path.getsize(file_path)) as f:
             return await upload_file(client, f, telegram_name, self._make_progress_printer(telegram_name, part_label))
 
     async def _send_album(self, client, supergroup, topic_id, file_names, uploaded_files):
