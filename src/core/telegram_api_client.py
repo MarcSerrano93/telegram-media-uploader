@@ -13,12 +13,18 @@ import telethon
 from FastTelethonhelper import upload_file
 from telethon import TelegramClient
 from telethon.errors import ForbiddenError
+from telethon.tl.core.gzippacked import GzipPacked
 from telethon.tl.functions.messages import GetForumTopicsRequest, CreateForumTopicRequest
 from telethon.tl.types import ForumTopic, UpdateNewChannelMessage
 
 from core.constants import Step, LogColor, PROJECT_ROOT
 from core.pipeline_stage import PipelineStage
 from core.utils import with_retries_async, format_size, format_duration, shorten_for_telegram
+
+# Telethon tries to gzip everything it sends. File parts (512 KB of video) do not get smaller, it only wastes CPU
+_gzip_if_smaller = GzipPacked.gzip_if_smaller
+GzipPacked.gzip_if_smaller = staticmethod(
+    lambda content_related, data: data if len(data) > 100_000 else _gzip_if_smaller(content_related, data))
 
 SESSION_PATH = os.path.join(PROJECT_ROOT, "uploader")   # uploader.session, keeps the Telegram login
 TOPIC_ICON_MOVIE = 5368653135101310687         # 🎬, from Telegram's topic icons

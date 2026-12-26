@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 from telethon.errors import ForbiddenError
+from telethon.tl.core.gzippacked import GzipPacked
 
 from conftest import FakeGroup, warning_reasons
 from core import shared_state
@@ -411,3 +412,8 @@ def test_text_poster_is_silent(telegram, split_movie):
 
     [topic] = telegram.topics.values()
     assert topic.messages[0].silent
+
+def test_only_small_requests_are_compressed():
+    small, part = b"a" * 10_000, b"a" * 512 * 1024
+    assert len(GzipPacked.gzip_if_smaller(True, small)) < len(small)
+    assert GzipPacked.gzip_if_smaller(True, part) is part
