@@ -4,38 +4,27 @@ Reads the next parts of a file in another thread while the current one is encryp
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 
-from telethon.utils import get_appropriated_part_size
-
-PARTS_AHEAD = 16   # Up to 8 MB in memory, with parts of 512 KB
+PART_SIZE = 512 * 1024   # The biggest one Telegram allows
+PARTS_AHEAD = 16         # Up to 8 MB in memory
 
 class ReadAheadFile:
     """
-    Has what FastTelethon uses of a file: name, read and tell. read returns a whole Telegram part (or what is left
-    of the file), whatever size is asked: FastTelethon asks for 1 KB at a time and joins them, which wastes CPU.
+    size: the size of the file. read returns the next PART_SIZE bytes, or what is left of the file.
     """
-    def __init__(self, file, file_size):
-        self.name = file.name
+    def __init__(self, file, size):
+        self.size = size
         self._file = file
-        self._part_size = get_appropriated_part_size(file_size) * 1024
-        self._position = 0
         self._parts = deque()
         self._executor = ThreadPoolExecutor(max_workers=1)   # Only one thread, so the parts are read in order
 
-    def read(self, _size=-1):
+    def read(self):
         while len(self._parts) < PARTS_AHEAD:
-            self._parts.append(self._executor.submit(self._file.read, self._part_size))
-        data = self._parts.popleft().result()
-        self._position += len(data)
-        return data
-
-    def tell(self):
-        return self._position
-
-    def fileno(self):
-        return self._file.fileno()
+            self._parts.append(self._executor.submit(self._file.read, PART_SIZE))
+        return self._parts.popleft().result()
 
     def __enter__(self):
         return self
 
     def __exit__(self, *_):
         self._executor.shutdown(cancel_futures=True)
+        self._file.close()

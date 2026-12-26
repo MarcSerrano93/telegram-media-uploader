@@ -1,27 +1,24 @@
+import io
 import os
 
 import pytest
 
-from core.read_ahead import ReadAheadFile
+from core.read_ahead import PART_SIZE, ReadAheadFile
 
-PART = 128 * 1024   # The size Telethon uses for small files
-
-@pytest.mark.parametrize("size", [0, 1, PART, PART + 1, 40 * PART + 7])
-def test_reads_the_whole_file_in_order(tmp_path, size):
+@pytest.mark.parametrize("size", [0, 1, PART_SIZE, PART_SIZE + 1, 20 * PART_SIZE + 7])
+def test_reads_the_whole_file_in_order(size):
     content = os.urandom(size)
-    path = tmp_path / "file"
-    path.write_bytes(content)
+    file = io.BytesIO(content)
 
-    with open(path, "rb") as file, ReadAheadFile(file, size) as f:
-        parts = list(iter(lambda: f.read(1024), b""))
-        assert f.tell() == size
+    with ReadAheadFile(file, size) as f:
+        parts = list(iter(f.read, b""))
 
     assert b"".join(parts) == content
-    assert all(len(part) == PART for part in parts[:-1])
+    assert all(len(part) == PART_SIZE for part in parts[:-1])
+    assert file.closed
 
-def test_read_errors_are_raised(tmp_path):
-    class BrokenFile:
-        name = "broken"
+def test_read_errors_are_raised():
+    class BrokenFile(io.BytesIO):
         def read(self, size):
             raise OSError("Disk error")
     with ReadAheadFile(BrokenFile(), 10) as f, pytest.raises(OSError, match="Disk error"):

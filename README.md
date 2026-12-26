@@ -94,7 +94,7 @@ pip install -r requirements.txt
 pip install --no-deps FastTelethonhelper==1.0.7
 ```
 
-`FastTelethonhelper` (parallel uploads, much faster than plain Telethon for big files) is installed
+`FastTelethonhelper` (parallel uploads, used when the media servers of Telegram do not answer) is installed
 with `--no-deps` because it depends on `TgCrypto`, which has no prebuilt package for Python 3.12+
 and would need the Visual C++ Build Tools to compile. `cryptg`, listed in `requirements.txt`,
 replaces it: Telethon uses it automatically for fast encryption.
@@ -258,6 +258,7 @@ pytest
 | `pipeline_stage.py` | Base class of the stages, each one a thread connected by queues |
 | `tmdb.py` | TMDB requests and the `{tmdb-<id>}` tag |
 | `telegram_api_client.py` | Base of the upload stage: connection, topics, file uploads in albums |
+| `media_upload.py` | Uploads big files through the media servers of Telegram |
 | `read_ahead.py` | Reads files in another thread while they are uploaded |
 | `zip_split.py` | Creates the multi-part zips |
 | `mkv_split.py` | Finds and runs `mkvmerge` to create playable MKV parts |

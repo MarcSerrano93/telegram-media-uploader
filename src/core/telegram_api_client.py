@@ -10,7 +10,6 @@ import time
 from queue import Queue
 
 import telethon
-from FastTelethonhelper import upload_file
 from telethon import TelegramClient
 from telethon.errors import ForbiddenError
 from telethon.tl.core.gzippacked import GzipPacked
@@ -18,6 +17,7 @@ from telethon.tl.functions.messages import GetForumTopicsRequest, CreateForumTop
 from telethon.tl.types import ForumTopic, UpdateNewChannelMessage
 
 from core.constants import Step, LogColor, PROJECT_ROOT
+from core.media_upload import upload_file
 from core.pipeline_stage import PipelineStage
 from core.read_ahead import ReadAheadFile
 from core.utils import with_retries_async, format_size, format_duration, shorten_for_telegram
@@ -137,9 +137,9 @@ class TelegramApiClient(PipelineStage):
 
     async def _upload_part(self, client, file_path, telegram_name, part_label):
         """
-        Uploads the file in parallel with FastTelethon. It is not visible in Telegram until it is sent in a message.
+        Uploads the file in parallel. It is not visible in Telegram until it is sent in a message.
         """
-        with open(file_path, "rb") as file, ReadAheadFile(file, os.path.getsize(file_path)) as f:
+        with ReadAheadFile(open(file_path, "rb"), os.path.getsize(file_path)) as f:
             return await upload_file(client, f, telegram_name, self._make_progress_printer(telegram_name, part_label))
 
     async def _send_album(self, client, supergroup, topic_id, file_names, uploaded_files):

@@ -77,6 +77,7 @@ class FakeTelegram:
         self.topics = {}
         self.general = []           # Messages of the General topic
         self.uploaded_files = []    # Names, in upload order
+        self.contents = {}          # Name -> content of the uploaded files
         self.sent_albums = []       # Names of the files of each send_file call with files
         self.lost_album_responses = 0   # Next albums that are sent, but whose response is lost
         self.request_errors = []        # Raised by the next topic requests
@@ -157,9 +158,11 @@ class FakeTelegram:
 def telegram(monkeypatch):
     fake = FakeTelegram()
     async def fake_upload_file(client, file, file_name, progress_callback):
-        size = os.fstat(file.fileno()).st_size
-        progress_callback(size, size)
+        content = b"".join(iter(file.read, b""))
+        assert len(content) == file.size
+        progress_callback(file.size, file.size)
         fake.uploaded_files.append(file_name)
+        fake.contents[file_name] = content
         return SimpleNamespace(name=file_name)
     monkeypatch.setattr(telegram_api_client, "upload_file", fake_upload_file)
     monkeypatch.setattr(telegram_api_client, "ForumTopic", FakeTopic)
