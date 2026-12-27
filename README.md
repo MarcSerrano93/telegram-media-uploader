@@ -233,6 +233,9 @@ To add a new season of a show, put its episodes in the show folder and run the T
 the new season's poster and episodes are sent, nothing is posted in General. The episodes already in
 the topic can stay in the folder or be removed from it.
 
+If the connection with Telegram is lost, the program does not need to be run again: it waits until it is back, for as
+long as needed, and goes on with the same file.
+
 Files uploaded on a resumed run arrive as a separate message, not inside the original album.
 
 ## Running the tests

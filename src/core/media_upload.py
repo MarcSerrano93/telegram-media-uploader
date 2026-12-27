@@ -13,12 +13,14 @@ from telethon.tl.functions.upload import SaveBigFilePartRequest
 from telethon.tl.types import InputFileBig
 
 from core.read_ahead import PART_SIZE
+from core.utils import wait_for_telegram
 
 CONNECTIONS = 20
 PARTS_PER_CONNECTION = 2
 SMALL_FILE_SIZE = 10 * 1024 * 1024  # Files up to this size need another request, Telethon uploads them
-PART_ATTEMPTS = 5
+PART_ATTEMPTS = 8
 PART_TIMEOUT = 120                  # Seconds
+CONNECT_TIMEOUT = 60                # Seconds, also to disconnect
 RECONNECT_DELAY = 5                 # Seconds, multiplied by the number of the attempt
 CONNECTION_ERRORS = (OSError, BufferError, asyncio.TimeoutError)   # BufferError: Telegram closed it, e.g. with a 429
 
@@ -31,12 +33,24 @@ class _Connection:
 
     async def connect(self):
         client, dc = self.client, self.dc
-        self.sender = MTProtoSender(client.session.auth_key, loggers=client._log, retries=2)
-        await self.sender.connect(client._connection(dc.ip_address, dc.port, dc.id, loggers=client._log, proxy=client._proxy))
+        sender = MTProtoSender(client.session.auth_key, loggers=client._log, retries=2)
+        try:
+            await wait_for_telegram(sender.connect(client._connection(
+                dc.ip_address, dc.port, dc.id, loggers=client._log, proxy=client._proxy)), CONNECT_TIMEOUT)
+        except BaseException:
+            await self._close(sender)
+            raise
+        self.sender = sender   # Only once it is connected, as the other parts of this connection use it right away
 
     async def disconnect(self):
         if self.sender:
-            await self.sender.disconnect()
+            await self._close(self.sender)
+
+    async def _close(self, sender):
+        try:
+            await wait_for_telegram(sender.disconnect(), CONNECT_TIMEOUT)
+        except CONNECTION_ERRORS:
+            pass   # It was already broken
 
     async def _reconnect(self, failed_sender, delay):
         async with self._lock:
@@ -53,7 +67,7 @@ class _Connection:
         for attempt in range(1, PART_ATTEMPTS + 1):
             sender = self.sender
             try:
-                if await asyncio.wait_for(self.client._call(sender, request), PART_TIMEOUT):
+                if await wait_for_telegram(self.client._call(sender, request), PART_TIMEOUT):
                     return
                 error = RuntimeError("Telegram did not save a part of the file")
             except CONNECTION_ERRORS as e:
@@ -83,7 +97,7 @@ async def _upload_parts(connections, file, progress_callback):
         # Takes the next part as soon as it is free, so a slow connection does not stop the others
         nonlocal uploaded
         for number in part_numbers:
-            data = file.read()
+            data = await file.read()
             await connection.send(SaveBigFilePartRequest(file_id, number, part_count, data))
             uploaded += len(data)
             progress_callback(uploaded, file.size)
@@ -103,7 +117,7 @@ async def _upload_file_regular(client, file, name, progress_callback):
     _, part_count, _ = await uploader.init_upload(file_id, file.size, PART_SIZE // 1024)
     uploaded = 0
     try:
-        while data := file.read():
+        while data := await file.read():
             await uploader.upload(data)
             uploaded += len(data)
             progress_callback(uploaded, file.size)
@@ -116,7 +130,10 @@ async def upload_file(client, file, name, progress_callback):
     Returns the uploaded file, to send it in a message. file: a ReadAheadFile.
     """
     if file.size <= SMALL_FILE_SIZE:
-        return await client.upload_file(b"".join(iter(file.read, b"")), file_name=name, progress_callback=progress_callback)
+        content = b""
+        while data := await file.read():
+            content += data
+        return await client.upload_file(content, file_name=name, progress_callback=progress_callback)
     dc = await _find_media_dc(client)
     if dc is None:
         return await _upload_file_regular(client, file, name, progress_callback)

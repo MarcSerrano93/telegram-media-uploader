@@ -158,7 +158,9 @@ class FakeTelegram:
 def telegram(monkeypatch):
     fake = FakeTelegram()
     async def fake_upload_file(client, file, file_name, progress_callback):
-        content = b"".join(iter(file.read, b""))
+        content = b""
+        while data := await file.read():
+            content += data
         assert len(content) == file.size
         progress_callback(file.size, file.size)
         fake.uploaded_files.append(file_name)

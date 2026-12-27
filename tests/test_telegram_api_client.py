@@ -378,7 +378,7 @@ def test_uploaded_parts_contain_the_movie_after_a_retry(telegram, split_movie, m
     async def upload_file(client, file, name, progress_callback):
         attempts.append(name)
         if attempts.count(name) == 1:
-            file.read()
+            await file.read()
             raise ConnectionError("Connection reset")
         return await real_upload_file(client, file, name, progress_callback)
     monkeypatch.setattr(telegram_api_client, "upload_file", upload_file)
@@ -451,3 +451,78 @@ def test_only_small_requests_are_compressed():
     small, part = b"a" * 10_000, b"a" * 512 * 1024
     assert len(GzipPacked.gzip_if_smaller(True, small)) < len(small)
     assert GzipPacked.gzip_if_smaller(True, part) is part
+
+class FakeClient:
+    """
+    The TelegramClient that the uploader creates. offline_checks: how many times it cannot connect.
+    """
+    def __init__(self, offline_checks=0):
+        self.connected, self.offline_checks = True, offline_checks
+
+    async def start(self, phone):
+        pass
+
+    async def get_entity(self, group):
+        return GROUP
+
+    def is_connected(self):
+        return self.connected
+
+    async def connect(self):
+        if self.offline_checks:
+            self.offline_checks -= 1
+            raise ConnectionError("Network is unreachable")
+        self.connected = True
+
+    async def disconnect(self):
+        self.connected = False
+
+    async def __call__(self, request):
+        assert self.connected
+
+def run_uploader(monkeypatch, client, names, operation):
+    """
+    Runs the whole upload thread with items that only do operation(name).
+    """
+    monkeypatch.setenv("API_ID", "1")
+    monkeypatch.setattr(telegram_api_client, "TelegramClient", lambda *args: client)
+    monkeypatch.setattr(telegram_api_client, "CONNECTION_RETRY_DELAY", 0)
+    uploader = MovieTelegramApiClient(Queue(), "group")
+    async def upload_item(client, supergroup, item):
+        await uploader._retry(item, lambda: operation(item.file_name))
+        item.status = FileStatus.UPLOADED
+    monkeypatch.setattr(uploader, "_upload_item", upload_item)
+    items = [SimpleNamespace(file_name=name, status=FileStatus.SPLIT) for name in names]
+    for item in [*items, None]:
+        uploader.input_queue.put(item)
+    uploader.start()
+    uploader.join(timeout=20)
+    assert not uploader.is_alive()
+    return [item.status for item in items]
+
+def test_being_offline_waits_instead_of_failing(monkeypatch, capsys):
+    client = FakeClient(offline_checks=20)
+    calls = []
+    async def operation(name):
+        calls.append(name)
+        if len(calls) == 1:
+            client.connected = False
+        if not client.connected:
+            raise ConnectionError("Cannot send requests while disconnected")
+
+    assert run_uploader(monkeypatch, client, ["a", "b"], operation) == [FileStatus.UPLOADED] * 2
+
+    assert calls == ["a", "a", "b"]
+    assert capsys.readouterr().out.count("No connection with Telegram") == 20
+
+def test_cancelled_request_is_retried_and_does_not_end_the_thread(monkeypatch):
+    calls = []
+    async def operation(name):
+        calls.append(name)
+        if name == "bad" or len(calls) == 1:
+            raise asyncio.CancelledError
+
+    statuses = run_uploader(monkeypatch, FakeClient(), ["a", "bad", "c"], operation)
+
+    assert statuses == [FileStatus.UPLOADED, FileStatus.ERROR, FileStatus.UPLOADED]
+    assert calls == ["a", "a", "bad", "bad", "bad", "c"]

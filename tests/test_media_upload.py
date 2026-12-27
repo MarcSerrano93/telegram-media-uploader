@@ -33,6 +33,7 @@ class FakeSender:
 
     def __init__(self, *args, **kwargs):
         self.address = None
+        self.pending = set()
 
     async def connect(self, address):
         if address in self.down:
@@ -42,7 +43,10 @@ class FakeSender:
         self.open.add(self)
 
     async def disconnect(self):
+        # Like Telethon, it cancels what was waiting for an answer
         self.open.discard(self)
+        for future in self.pending:
+            future.cancel()
 
 class FakeClient(TelegramClient):
     """
@@ -69,7 +73,8 @@ class FakeClient(TelegramClient):
         return await self._call(None, request)
 
     async def _call(self, sender, request):
-        assert sender is None or sender in FakeSender.open
+        if sender and sender not in FakeSender.open:
+            raise ConnectionError("Cannot send requests while disconnected")
         await asyncio.sleep(0)
         if self.failures.get(request.file_part):
             failure = self.failures[request.file_part].pop(0)
@@ -77,6 +82,10 @@ class FakeClient(TelegramClient):
                 raise failure
             if failure == "no answer":
                 await asyncio.sleep(60)
+            if failure == "wait":   # Until the connection is closed
+                future = self.loop.create_future()
+                sender.pending.add(future)
+                await future
             return False
         assert request.file_part not in self.parts
         self.parts[request.file_part] = request.bytes
@@ -146,6 +155,22 @@ def test_only_the_failed_part_is_sent_again(failure, capsys):
 
     assert client.failures == {0: [], 13: []}
     assert "A connection failed, opening it again" in capsys.readouterr().out
+
+def test_part_cancelled_by_telethon_is_sent_again():
+    # The first parts of each connection fail, so it is closed while its second part is still waiting
+    client = FakeClient(server(MEDIA, media_only=True))
+    client.failures = {number: [ConnectionError("Closed")] if number < CONNECTIONS else ["wait"] for number in range(2 * CONNECTIONS)}
+    upload(client, os.urandom(25 * MB))
+    assert not any(client.failures.values())
+
+def test_disconnect_that_fails_does_not_stop_the_upload(monkeypatch):
+    async def disconnect(self):
+        FakeSender.open.discard(self)
+        raise asyncio.CancelledError
+    monkeypatch.setattr(FakeSender, "disconnect", disconnect)
+    client = FakeClient(server(MEDIA, media_only=True))
+    client.failures = {0: [ConnectionError("Closed")]}
+    upload(client, os.urandom(15 * MB))
 
 def test_part_that_always_fails_is_an_error():
     client = FakeClient(server(MEDIA, media_only=True))
