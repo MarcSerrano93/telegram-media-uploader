@@ -88,6 +88,19 @@ def with_retries(step: Step, file_name, operation, permanent_errors=()):
             time.sleep(delay)
             attempt += counts
 
+async def wait_for_telegram(coroutine, timeout=None):
+    """
+    Awaits a coroutine that uses Telethon, up to timeout seconds. When Telethon closes a connection it cancels what was
+    waiting for an answer. CancelledError is not an Exception: nothing would retry it and it would end the whole
+    thread, so it is raised as a ConnectionError.
+    """
+    try:
+        return await asyncio.wait_for(coroutine, timeout)
+    except asyncio.CancelledError:
+        if asyncio.current_task().cancelling():   # It is this task what was cancelled, not the request
+            raise
+        raise ConnectionError("The connection with Telegram was closed") from None
+
 async def with_retries_async(step: Step, file_name, operation, permanent_errors=()):
     """
     Same as with_retries, for async operations: awaits operation() and retries it if it fails.

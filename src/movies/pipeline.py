@@ -17,8 +17,8 @@ def read_items(config, name_filter=""):
 def create_stages(config, input_queue):
     """
     TMDB -> zip parts -> (optional) MKV parts -> upload, connected by queues.
-    The queues after a split hold one movie: splitting is faster than uploading, and without a limit every movie
-    would be split before the first upload ends and its parts deleted, which could fill the disk.
+    The queues after a split hold one movie: without a limit the MKV parts of every movie would be created before the
+    first upload ends and its parts deleted, which could fill the disk. The zip parts are not written to disk.
     """
     split_queue, upload_queue = Queue(), Queue(maxsize=1)
     stages = [MovieTmdbApiClient(input_queue, split_queue)]

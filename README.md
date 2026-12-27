@@ -16,13 +16,13 @@ For each `.mkv` file in the source folder, the program:
 
 1. Reads the TMDB id from the file name.
 2. Fetches the movie info from TMDB (Spanish title, English title, year, genres, runtime, poster).
-3. If the file is bigger than `telegram_size_limit_mb`, splits it into a multi-part zip (`.zip.001`,
-   `.zip.002`...) in a temporary folder inside the destination folder. It is the same format as 7-Zip's
-   split archives, opened with 7-Zip or WinRAR.
+3. If the file is bigger than `telegram_size_limit_mb`, it is sent as a multi-part zip (`.zip.001`,
+   `.zip.002`...). The parts are created while they are uploaded, without writing them to disk. It is
+   the same format as 7-Zip's split archives, opened with 7-Zip or WinRAR.
 4. Finds the movie's topic in the Telegram group, or creates it, posts the poster with a caption
    and uploads the file or parts.
-5. Once uploaded, moves the original file to its own folder inside the destination folder and deletes
-   the parts. Until then everything stays in place, so a failed upload can be run again.
+5. Once uploaded, moves the original file to its own folder inside the destination folder. Until then
+   it stays in place, so a failed upload can be run again.
 
 Optionally, each movie also goes to a second group as MKV files that play without unzipping
 (`mkv_parts_enabled`, needs [MKVToolNix](https://mkvtoolnix.download)). Movies bigger than the limit are
@@ -94,7 +94,7 @@ pip install -r requirements.txt
 pip install --no-deps FastTelethonhelper==1.0.7
 ```
 
-`FastTelethonhelper` (parallel uploads, much faster than plain Telethon for big files) is installed
+`FastTelethonhelper` (parallel uploads, used when the media servers of Telegram do not answer) is installed
 with `--no-deps` because it depends on `TgCrypto`, which has no prebuilt package for Python 3.12+
 and would need the Visual C++ Build Tools to compile. `cryptg`, listed in `requirements.txt`,
 replaces it: Telethon uses it automatically for fast encryption.
@@ -177,15 +177,13 @@ log in automatically.
 ### Result in movies mode
 
 Each movie gets a folder in the destination named after the source file. Split parts are named after
-the TMDB title. While a big movie is being uploaded, its folder has the parts:
+the TMDB title. The zip parts are never on disk. With `mkv_parts_enabled`, while a big movie is being
+uploaded its folder has the MKV parts:
 
 ```
 Uploaded/
   Movie Title (2024) {tmdb-112233}/
-    zip_files/
-      Título (2024).zip.001
-      Título (2024).zip.002
-    mkv_parts/                              <- only with mkv_parts_enabled
+    mkv_parts/
       Título (2024) {tmdb-112233} pt1.mkv
       Título (2024) {tmdb-112233} pt2.mkv
 ```
@@ -198,11 +196,11 @@ Uploaded/
     Movie Title (2024) {tmdb-112233}.mkv
 ```
 
-Big movies wait for the uploads before being split, so with `mkv_parts_enabled` the parts of up to 5
-movies can be on disk at once, at different stages. For 5 GB movies, keep about 40 GB free in the
-destination folder.
+Big movies wait for the uploads before being split, so with `mkv_parts_enabled` the MKV parts of up to
+3 movies can be on disk at once, at different stages. For 5 GB movies, keep about 15 GB free in the
+destination folder. Without it, no extra space is needed.
 
-On Windows, the full path of each part must fit in 259 characters. If the destination folder, the source
+On Windows, the full path of each MKV part must fit in 259 characters. If the destination folder, the source
 file name and the TMDB title together are too long, the movie stops with a `Path too long` error.
 
 Telegram changes file names longer than 64 bytes (an accented letter takes 2): spaces become `_` and
@@ -226,7 +224,7 @@ topic gets the show poster with a "¡Ir a la serie!" link to the topic.
 
 Fix the problem shown in the summary and run the script again. Already processed work is not repeated:
 
-- Files already split (their `zip_files` or `mkv_parts` folder exists) are not split again.
+- Files already split into MKV parts (their `mkv_parts` folder exists) are not split again.
 - The existing topic is found by its `{tmdb-<id>}` tag and reused, no duplicate is created.
 - The posters, backdrop and any files already in the topic are skipped; only the missing ones are uploaded.
   Files are recognized by name, so a renamed file is uploaded again.
@@ -234,6 +232,9 @@ Fix the problem shown in the summary and run the script again. Already processed
 To add a new season of a show, put its episodes in the show folder and run the TV mode again: only
 the new season's poster and episodes are sent, nothing is posted in General. The episodes already in
 the topic can stay in the folder or be removed from it.
+
+If the connection with Telegram is lost, the program does not need to be run again: it waits until it is back, for as
+long as needed, and goes on with the same file.
 
 Files uploaded on a resumed run arrive as a separate message, not inside the original album.
 
@@ -258,7 +259,9 @@ pytest
 | `pipeline_stage.py` | Base class of the stages, each one a thread connected by queues |
 | `tmdb.py` | TMDB requests and the `{tmdb-<id>}` tag |
 | `telegram_api_client.py` | Base of the upload stage: connection, topics, file uploads in albums |
-| `zip_split.py` | Creates the multi-part zips |
+| `media_upload.py` | Uploads big files through the media servers of Telegram |
+| `read_ahead.py` | Reads files in another thread while they are uploaded |
+| `zip_split.py` | Creates the multi-part zips while they are uploaded |
 | `mkv_split.py` | Finds and runs `mkvmerge` to create playable MKV parts |
 | `utils.py` | Retries, error/warning reporting and the final summary |
 | `constants.py` | Shared constants |
@@ -268,7 +271,7 @@ pytest
 | `folder_reader.py` | Lists the `.mkv` files of the source folder |
 | `tmdb_api_client.py` | Stage 1: fetches the movie info from TMDB |
 | `tmdb_constants.py` | Spanish genre names |
-| `file_splitter.py` | Stage 2: splits big movies into zip parts |
+| `file_splitter.py` | Stage 2: prepares the zip parts of big movies |
 | `mkv_splitter.py` | Optional stage 3: splits big movies into MKV parts |
 | `telegram_api_client.py` | Last stage: creates the topic, uploads the poster and files in each group and deletes the parts |
 | `movie.py` | Movie data and the Telegram caption |

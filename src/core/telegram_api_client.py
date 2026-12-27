@@ -10,21 +10,31 @@ import time
 from queue import Queue
 
 import telethon
-from FastTelethonhelper import upload_file
 from telethon import TelegramClient
 from telethon.errors import ForbiddenError
+from telethon.tl.core.gzippacked import GzipPacked
+from telethon.tl.functions.help import GetNearestDcRequest
 from telethon.tl.functions.messages import GetForumTopicsRequest, CreateForumTopicRequest
 from telethon.tl.types import ForumTopic, UpdateNewChannelMessage
 
 from core.constants import Step, LogColor, PROJECT_ROOT
+from core.media_upload import upload_file
 from core.pipeline_stage import PipelineStage
-from core.utils import with_retries_async, format_size, format_duration, shorten_for_telegram
+from core.read_ahead import ReadAheadFile
+from core.utils import with_retries_async, format_size, format_duration, shorten_for_telegram, wait_for_telegram
+
+# Telethon tries to gzip everything it sends. File parts (512 KB of video) do not get smaller, it only wastes CPU
+_gzip_if_smaller = GzipPacked.gzip_if_smaller
+GzipPacked.gzip_if_smaller = staticmethod(
+    lambda content_related, data: data if len(data) > 100_000 else _gzip_if_smaller(content_related, data))
 
 SESSION_PATH = os.path.join(PROJECT_ROOT, "uploader")   # uploader.session, keeps the Telegram login
 TOPIC_ICON_MOVIE = 5368653135101310687         # 🎬, from Telegram's topic icons
 TOPIC_TITLE_MAX_LENGTH = 128
 ALBUM_MAX_FILES = 10                            # Telegram limit of files per album
 PROGRESS_STEP_PERCENT = 10
+CONNECTION_TIMEOUT = 60                         # Seconds
+CONNECTION_RETRY_DELAY = 60                     # Seconds
 PERMANENT_TELEGRAM_ERRORS = (ForbiddenError,)   # No rights to create topics or post: retrying won't help
 TOPIC_LINK_URL = "https://t.me/c/{group_id}/{topic_id}"
 
@@ -45,6 +55,7 @@ class TelegramApiClient(PipelineStage):
     def __init__(self, input_queue: Queue, telegram_group):
         super().__init__(input_queue)
         self.telegram_group = telegram_group
+        self.client = None
 
     async def _upload_item(self, client, supergroup, item):
         """
@@ -52,8 +63,36 @@ class TelegramApiClient(PipelineStage):
         """
         raise NotImplementedError
 
+    async def _wait_for_connection(self):
+        """
+        Waits until Telegram answers, for as long as needed: without connection every item left would fail.
+        Telethon stops trying to reconnect after a few seconds, so the client is connected again here.
+        """
+        client = self.client
+        while True:
+            try:
+                if not client.is_connected():
+                    await wait_for_telegram(client.connect(), CONNECTION_TIMEOUT)
+                await wait_for_telegram(client(GetNearestDcRequest()), CONNECTION_TIMEOUT)   # Any small request
+                return
+            except (OSError, BufferError, asyncio.TimeoutError) as e:
+                self.log(f"No connection with Telegram ({type(e).__name__}), trying again in {CONNECTION_RETRY_DELAY}s")
+            try:
+                await wait_for_telegram(client.disconnect(), CONNECTION_TIMEOUT)
+            except (OSError, asyncio.TimeoutError):
+                pass   # It was already broken
+            await asyncio.sleep(CONNECTION_RETRY_DELAY)
+
     async def _retry(self, item, operation):
-        return await with_retries_async(self.step, item.file_name, operation, PERMANENT_TELEGRAM_ERRORS)
+        failed = False
+        async def attempt():
+            nonlocal failed
+            if failed and self.client:
+                # Being offline does not use up the attempts
+                await self._wait_for_connection()
+            failed = True
+            return await wait_for_telegram(operation())
+        return await with_retries_async(self.step, item.file_name, attempt, PERMANENT_TELEGRAM_ERRORS)
 
     async def _find_topic(self, client, supergroup, tmdb_id):
         """
@@ -128,11 +167,19 @@ class TelegramApiClient(PipelineStage):
         stem, extension = os.path.splitext(file_name)
         return shorten_for_telegram(stem, extension) + extension
 
-    async def _upload_part(self, client, file_path, telegram_name, part_label):
+    def _get_file_size(self, folder, name, split_zip):
+        return split_zip.part_sizes[name] if split_zip else os.path.getsize(os.path.join(folder, name))
+
+    def _open_file(self, folder, name, split_zip):
+        file = split_zip.open_part(name) if split_zip else open(os.path.join(folder, name), "rb")
+        return ReadAheadFile(file, self._get_file_size(folder, name, split_zip))
+
+    async def _upload_part(self, client, open_file, telegram_name, part_label):
         """
-        Uploads the file in parallel with FastTelethon. It is not visible in Telegram until it is sent in a message.
+        Uploads the file in parallel. It is not visible in Telegram until it is sent in a message.
+        open_file: a function that opens it, called in another thread as it can take long (see SplitZip.open_part).
         """
-        with open(file_path, "rb") as f:
+        with await asyncio.to_thread(open_file) as f:
             return await upload_file(client, f, telegram_name, self._make_progress_printer(telegram_name, part_label))
 
     async def _send_album(self, client, supergroup, topic_id, file_names, uploaded_files):
@@ -144,9 +191,10 @@ class TelegramApiClient(PipelineStage):
         files = uploaded_files[0] if len(uploaded_files) == 1 else uploaded_files
         await client.send_file(entity=supergroup, file=files, force_document=True, reply_to=topic_id, silent=True)
 
-    async def _upload_files(self, client, supergroup, topic_id, item, label, folder, file_names, sent_files):
+    async def _upload_files(self, client, supergroup, topic_id, item, label, folder, file_names, sent_files, split_zip=None):
         """
         Uploads the files of folder that are not in sent_files, in order and in albums of up to 10.
+        split_zip: if given, the files are its parts, created while they are uploaded, and folder is not used.
         label: what is uploaded, for the logs (e.g. "movie: <title>").
         Files are uploaded and recognized by their Telegram name, see _get_telegram_file_name.
         """
@@ -165,17 +213,16 @@ class TelegramApiClient(PipelineStage):
             album_names = pending[i:i + ALBUM_MAX_FILES]
             uploaded_files = []
             for name in album_names:
-                file_path = os.path.join(folder, name)
                 part_label = f"file {file_names.index(name) + 1}/{len(file_names)}"
-                uploaded_files.append(await self._retry(item, lambda: self._upload_part(client, file_path, telegram_names[name], part_label)))
-                total_size += os.path.getsize(file_path)
+                uploaded_files.append(await self._retry(item, lambda: self._upload_part(client, lambda: self._open_file(folder, name, split_zip), telegram_names[name], part_label)))
+                total_size += self._get_file_size(folder, name, split_zip)
             album_telegram_names = [telegram_names[name] for name in album_names]
             await self._retry(item, lambda: self._send_album(client, supergroup, topic_id, album_telegram_names, uploaded_files))
         elapsed_time = max(time.time() - start_time, 0.001)
         self.log(f"{label} uploaded in {format_duration(elapsed_time)} ({format_size(total_size)}, {format_size(total_size / elapsed_time)}/s)")
 
     async def _upload_items(self):
-        client = TelegramClient(SESSION_PATH, int(os.getenv("API_ID")), os.getenv("API_HASH"))
+        client = self.client = TelegramClient(SESSION_PATH, int(os.getenv("API_ID")), os.getenv("API_HASH"))
         supergroup = None
         try:
             try:
@@ -193,8 +240,8 @@ class TelegramApiClient(PipelineStage):
                     continue
                 try:
                     await self._upload_item(client, supergroup, item)
-                except Exception as e:
-                    self.fail(item, e)
+                except (Exception, asyncio.CancelledError) as e:   # If this thread ends, nothing else is uploaded
+                    self.fail(item, repr(e) if isinstance(e, asyncio.CancelledError) else e)
         finally:
             await client.disconnect()
 

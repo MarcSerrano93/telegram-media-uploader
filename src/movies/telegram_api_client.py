@@ -57,14 +57,12 @@ class MovieTelegramApiClient(TelegramApiClient):
 
     def _get_files_to_upload(self, movie: Movie):
         """
-        Returns the folder and names of the files for the main group: the zip parts or, for small movies, the movie file.
+        Returns the folder and names of the files for the main group: the zip parts (which are not in any folder, see
+        SplitZip) or, for small movies, the movie file.
         """
-        if not movie.zip_parts_path:
+        if not movie.split_zip:
             return self._get_whole_file(movie)
-        parts = sorted(os.listdir(movie.zip_parts_path))
-        if not parts:
-            raise PermanentError(f"No zip parts found in {movie.zip_parts_path}")
-        return movie.zip_parts_path, parts
+        return None, list(movie.split_zip.part_sizes)
 
     def _get_mkv_files_to_upload(self, movie: Movie):
         """
@@ -77,7 +75,7 @@ class MovieTelegramApiClient(TelegramApiClient):
     async def _upload_item(self, client, supergroup, movie: Movie):
         """
         Full upload of one movie: to the main group and, if enabled, to the MKV group. Then moves the original to its
-        folder in the destination and deletes the parts. If an upload fails, everything stays for the next run.
+        folder in the destination and deletes the MKV parts. If an upload fails, everything stays for the next run.
         The MKV group is looked up first, so a wrong link fails before uploading anything.
         """
         mkv_group = None
@@ -85,7 +83,7 @@ class MovieTelegramApiClient(TelegramApiClient):
             mkv_group = await self._retry(movie, lambda: client.get_entity(self.mkv_parts_telegram_group))
 
         folder, file_names = self._get_files_to_upload(movie)
-        await self._upload_to_group(client, supergroup, movie, folder, file_names, f"movie: {movie.title}")
+        await self._upload_to_group(client, supergroup, movie, folder, file_names, f"movie: {movie.title}", movie.split_zip)
         if mkv_group:
             folder, file_names = self._get_mkv_files_to_upload(movie)
             await self._upload_to_group(client, mkv_group, movie, folder, file_names, f"MKV of movie: {movie.title}")
@@ -94,7 +92,7 @@ class MovieTelegramApiClient(TelegramApiClient):
         await self._move_original_to_destination(movie)
         await self._delete_parts(movie)
 
-    async def _upload_to_group(self, client, supergroup, movie: Movie, folder, file_names, label):
+    async def _upload_to_group(self, client, supergroup, movie: Movie, folder, file_names, label, split_zip=None):
         """
         Fills the topic of the movie in one group: find or create it, send the poster (also to the General topic) and
         upload the files in albums of up to 10. Whatever is already in the topic is skipped.
@@ -114,7 +112,7 @@ class MovieTelegramApiClient(TelegramApiClient):
             await self._retry(movie, lambda: self._send_general_poster(client, supergroup, topic_id, movie))
             await self._retry(movie, lambda: self._send_poster(client, supergroup, topic_id, movie))
 
-        await self._upload_files(client, supergroup, topic_id, movie, label, folder, file_names, sent_files)
+        await self._upload_files(client, supergroup, topic_id, movie, label, folder, file_names, sent_files, split_zip)
 
     async def _move_original_to_destination(self, movie: Movie):
         """
@@ -133,11 +131,10 @@ class MovieTelegramApiClient(TelegramApiClient):
         """
         The parts are already in Telegram and can be created again from the original, so they only take up disk space.
         """
-        for parts_path in (movie.zip_parts_path, movie.mkv_parts_path):
-            if not parts_path:
-                continue
-            try:
-                await with_retries_async(self.step, movie.file_name, lambda: asyncio.to_thread(shutil.rmtree, parts_path))
-                self.log(f"Parts deleted: {parts_path}")
-            except Exception as e:
-                report_warning(self.step, movie.file_name, f"Uploaded, but could not delete {parts_path}: {e}")
+        if not movie.mkv_parts_path:
+            return
+        try:
+            await with_retries_async(self.step, movie.file_name, lambda: asyncio.to_thread(shutil.rmtree, movie.mkv_parts_path))
+            self.log(f"Parts deleted: {movie.mkv_parts_path}")
+        except Exception as e:
+            report_warning(self.step, movie.file_name, f"Uploaded, but could not delete {movie.mkv_parts_path}: {e}")

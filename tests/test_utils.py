@@ -6,7 +6,7 @@ import pytest
 from core import shared_state, utils
 from core.constants import FileStatus, Step
 from core.utils import (PermanentError, check_path_length, format_duration, format_size, print_summary, report_failure,
-                        report_warning, with_retries, with_retries_async)
+                        report_warning, with_retries, with_retries_async, wait_for_telegram)
 from movies.movie import Movie
 
 def test_path_over_the_limit_is_a_permanent_error(monkeypatch, tmp_path):
@@ -156,3 +156,20 @@ def test_summary_with_errors_and_warnings(capsys):
     assert "Stopped with status PARSED" in output   # Not finished, without a reported error
     assert "WARNINGS (1)" in output
     assert "No errors" not in output
+
+def test_request_cancelled_by_telethon_is_a_connection_error():
+    async def run():
+        future = asyncio.get_running_loop().create_future()
+        future.cancel()
+        await wait_for_telegram(future)
+    with pytest.raises(ConnectionError, match="was closed"):
+        asyncio.run(run())
+
+def test_cancelling_the_task_still_works():
+    async def run():
+        task = asyncio.create_task(wait_for_telegram(asyncio.sleep(60)))
+        await asyncio.sleep(0)
+        task.cancel()
+        await task
+    with pytest.raises(asyncio.CancelledError):
+        asyncio.run(run())

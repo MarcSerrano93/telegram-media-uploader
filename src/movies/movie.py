@@ -24,7 +24,7 @@ class Movie:
         self.file_full_path = file_full_path
         self.file_name = os.path.basename(file_full_path)
         self.destination_path = ""
-        self.zip_parts_path = ""    # Only for movies split into zip parts
+        self.split_zip = None       # Only for movies split into zip parts
         self.mkv_parts_path = ""    # Only for movies split into MKV parts
         self.title = ""
         self.title_en = ""
