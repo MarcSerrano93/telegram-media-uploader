@@ -486,6 +486,7 @@ def run_uploader(monkeypatch, client, names, operation):
     """
     monkeypatch.setenv("API_ID", "1")
     monkeypatch.setattr(telegram_api_client, "TelegramClient", lambda *args: client)
+    monkeypatch.setattr(telegram_api_client, "UploaderSession", lambda path: path)
     monkeypatch.setattr(telegram_api_client, "CONNECTION_RETRY_DELAY", 0)
     uploader = MovieTelegramApiClient(Queue(), "group")
     async def upload_item(client, supergroup, item):

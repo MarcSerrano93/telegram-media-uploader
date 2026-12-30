@@ -21,6 +21,7 @@ from core.constants import Step, LogColor, PROJECT_ROOT
 from core.media_upload import upload_file
 from core.pipeline_stage import PipelineStage
 from core.read_ahead import ReadAheadFile
+from core.telegram_session import UploaderSession
 from core.utils import with_retries_async, format_size, format_duration, shorten_for_telegram, wait_for_telegram
 
 # Telethon tries to gzip everything it sends. File parts (512 KB of video) do not get smaller, it only wastes CPU
@@ -222,7 +223,7 @@ class TelegramApiClient(PipelineStage):
         self.log(f"{label} uploaded in {format_duration(elapsed_time)} ({format_size(total_size)}, {format_size(total_size / elapsed_time)}/s)")
 
     async def _upload_items(self):
-        client = self.client = TelegramClient(SESSION_PATH, int(os.getenv("API_ID")), os.getenv("API_HASH"))
+        client = self.client = TelegramClient(UploaderSession(SESSION_PATH), int(os.getenv("API_ID")), os.getenv("API_HASH"))
         supergroup = None
         try:
             try:
